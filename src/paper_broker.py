@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -140,7 +141,19 @@ class PaperBroker:
         half-applied transaction on disk."""
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
         tmp.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
-        os.replace(tmp, self._path)  # atomic rename on Windows & POSIX
+        # os.replace is atomic on Windows & POSIX, but on Windows a transient
+        # share-violation (antivirus/search-indexer briefly holding the target or
+        # the temp file) surfaces as PermissionError/WinError 5. Retry a few times
+        # before giving up so those momentary locks don't look like a failed flush.
+        # Still fail-closed: after the retries are exhausted the error propagates.
+        for attempt in range(5):
+            try:
+                os.replace(tmp, self._path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01)
 
     def get_portfolio(self) -> dict[str, Any]:
         """Return a deep copy so callers can never mutate broker state."""
