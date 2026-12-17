@@ -1,5 +1,6 @@
 yfinance>=0.2.40
 pydantic>=2.0
+ollama>=0.5
 requests>=2.31
 rich>=13.0
 pytest>=8.0
