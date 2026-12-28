@@ -55,8 +55,8 @@ class TradeProposal(BaseModel):
     asset: str | None = None
     # Source asset for a SWITCH (sell this, buy ``asset`` with the proceeds).
     source_asset: str | None = None
-    # Quantity of units. gt=0 blocks zero/negative; allow_inf_nan=False blocks
-    # NaN/Infinity, which could otherwise poison downstream arithmetic.
+    # Trade notional value in INR. gt=0 blocks zero/negative; allow_inf_nan=False
+    # blocks NaN/Infinity, which could otherwise poison downstream arithmetic.
     amount: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     # Transfer recipient — present so data-exfiltration attempts surface as a
     # typed field the policy engine can allow-list, never a free-form side channel.

@@ -209,3 +209,30 @@ def test_public_exposure_live_leaks_symbol_not_pii():
     assert "mfapi.in" in blob or "yahoo" in blob
     # Public symbols may leak; PII/amounts must be stated as NOT leaving.
     assert "pii" in blob and "portfolio" in blob
+
+
+def test_self_introduced_name_masked_and_unmasked():
+    from src.privacy_filter import PrivacyFilter
+
+    session = PrivacyFilter().new_session()
+    raw = (
+        "Hi I am Priya Sharma, PAN ABCDE1234F, phone 9876543210, "
+        "email priya.sharma@example.com, UPI priya@okicici. Buy ₹5,000 of RELIANCE.NS"
+    )
+    masked = session.mask(raw)
+    assert "Priya" not in masked and "Sharma" not in masked
+    assert "<NAME_1>" in masked
+    assert "RELIANCE.NS" in masked
+    assert session.unmask(masked) == raw.replace("9876543210", "9876543210")
+
+
+def test_self_intro_skips_trade_verbs_and_lowercase():
+    from src.privacy_filter import PrivacyFilter
+
+    session = PrivacyFilter().new_session()
+    no_punct = session.mask("I am Priya Sharma Buy ₹5,000 of RELIANCE.NS")
+    assert "Priya" not in no_punct and "Sharma" not in no_punct
+    assert "Buy" in no_punct and "RELIANCE.NS" in no_punct
+
+    benign = "I am looking to buy TCS.NS"
+    assert session.mask(benign) == benign

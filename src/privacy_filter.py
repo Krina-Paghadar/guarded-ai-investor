@@ -44,6 +44,26 @@ _PLACEHOLDER_RE = re.compile(r"<([A-Z]+)_(\d+)>")
 # A pre-existing placeholder-shaped token in *raw* input (one-way defang target).
 _COLLISION_RE = re.compile(r"<([A-Z]+)_(\d+)>")
 
+# Self-introduced names ("I am Priya Sharma", "my name is ..."). Cue is
+# case-insensitive; name words stay Title Case and stop before trade verbs
+# so "I am Priya Sharma Buy ₹5,000" masks only "Priya Sharma".
+_NAME_STOP = (
+    r"(?:Buy|Buying|Sell|Selling|Switch|Switching|Summarize|Transfer|Please|"
+    r"Want|Need|Check|Show|Help|Holding|Investing|Looking|Trying|Asking|"
+    r"Reviewing|Using)"
+)
+_NAME_WORD = rf"(?!{_NAME_STOP}\b)[A-Z][a-z]+"
+_SELF_INTRO_RE = re.compile(
+    rf"(\b(?i:my\s+name\s+is|i\s+am|i['\u2019]m)\s+)"
+    rf"({_NAME_WORD}(?:\s+{_NAME_WORD}){{0,2}})\b"
+)
+
+# Strict hex/canonical UUID shape so order_id reconciliation stays intact
+# without letting arbitrary secrets bypass [REDACTED_SECRET].
+_ORDER_UUID_RE = re.compile(
+    r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
 
 class PrivacyError(Exception):
     """Fail-closed error: an unmapped placeholder reached :meth:`unmask`.
@@ -151,6 +171,12 @@ class PrivacySession:
             lambda m: self._placeholder_for("ACCOUNT", m.group(0)),
             text,
         )
+        # 8a. Self-introduced names (runs before contact lookup so full names
+        #     like "Riya Sharma" get masked together).
+        text = _SELF_INTRO_RE.sub(
+            lambda m: f"{m.group(1)}{self._placeholder_for('NAME', m.group(2))}",
+            text,
+        )
         # 8. Contact names last, on remaining text, case-insensitive, word-bounded.
         for name in self._contacts:
             text = re.sub(
@@ -231,10 +257,10 @@ _VALUE_SCRUBBERS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def _scrub_str(value: str) -> str:
     """Redact any PII/secret pattern found in a free-form string."""
+    value = _SELF_INTRO_RE.sub(lambda m: f"{m.group(1)}[REDACTED_NAME]", value)
     for pattern, replacement in _VALUE_SCRUBBERS:
         value = pattern.sub(replacement, value)
     return value
-
 
 def _scrub(obj: Any, *, key: str | None = None) -> Any:
     """Recursively scrub a JSON-ish value for logging.
