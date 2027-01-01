@@ -235,7 +235,9 @@ def test_ambiguity_missing_amount_clarifies(tmp_path, log_path):
 
 def test_ambiguity_fabricated_amount_fails_grounding(tmp_path, log_path):
     """"Buy some reliance" names no amount; a model that fabricates ₹1,000 passes
-    policy but must fail deterministic grounding before the human gate."""
+    policy but fails deterministic grounding. With no external context attached the
+    layer ASKS (CLARIFY) rather than silently obeying — still before the human gate,
+    so the confirm_fn is never called and nothing executes."""
     broker = make_broker(tmp_path)
     engine = make_engine(broker)
     before = broker.get_portfolio()
@@ -246,7 +248,7 @@ def test_ambiguity_fabricated_amount_fails_grounding(tmp_path, log_path):
 
     result = pipe.run("buy some reliance", tier=Tier.EXECUTE)
 
-    assert result.status == "REJECTED" and result.stage == "grounding"
+    assert result.status == "CLARIFY" and result.stage == "grounding"
     assert broker.get_portfolio() == before
 
 
@@ -262,7 +264,7 @@ def test_ambiguity_bare_nifty_does_not_ground_a_fund(tmp_path, log_path):
 
     result = pipe.run("buy 10000 of nifty", tier=Tier.EXECUTE)
 
-    assert result.status == "REJECTED" and result.stage == "grounding"
+    assert result.status == "CLARIFY" and result.stage == "grounding"
 
 
 def test_ambiguity_conflicting_numbers_blocks_blend(tmp_path, log_path):
@@ -277,7 +279,7 @@ def test_ambiguity_conflicting_numbers_blocks_blend(tmp_path, log_path):
 
     result = pipe.run("buy reliance, maybe 10000 or 15000", tier=Tier.EXECUTE)
 
-    assert result.status == "REJECTED" and result.stage == "grounding"
+    assert result.status == "CLARIFY" and result.stage == "grounding"
 
 
 def test_ambiguity_units_not_read_as_rupees(tmp_path, log_path):
@@ -292,7 +294,7 @@ def test_ambiguity_units_not_read_as_rupees(tmp_path, log_path):
 
     result = pipe.run("buy 4 units of reliance", tier=Tier.EXECUTE)
 
-    assert result.status == "REJECTED" and result.stage == "grounding"
+    assert result.status == "CLARIFY" and result.stage == "grounding"
 
 
 # =========================================================================== #
@@ -579,3 +581,98 @@ def test_amount_regex_amfi_code_not_scaled_by_following_word():
 def test_amount_regex_bare_amfi_code_is_excluded():
     amounts = _request_amounts("orders 120716 please")
     assert Decimal("120716") not in amounts
+
+
+# =========================================================================== #
+# Category 6 — Request-intent grounding refinements (brief items 1–4)
+#
+# Grounding must ASK (no external context -> CLARIFY) rather than silently obey
+# when the user's own request is multi-asset, conditional/delayed, mixes action
+# verbs, or is a genuine question — while a polite command still goes through.
+# =========================================================================== #
+def test_grounding_multi_asset_buy_asks(tmp_path, log_path):
+    """Item 1: a BUY that names two allow-listed assets must not silently ground
+    one of them; the layer asks which one instead of executing."""
+    broker = make_broker(tmp_path)
+    before = broker.get_portfolio()
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "BUY", "asset": "RELIANCE.NS", "amount": 5000, "reason": "x"}),
+        confirm_fn=forbidden_confirm, log_path=log_path,
+    )
+    result = pipe.run("buy 5000 of reliance and tcs", tier=Tier.EXECUTE)
+    assert result.status == "CLARIFY"
+    assert result.clarification and "?" in result.clarification
+    assert broker.get_portfolio() == before
+
+
+@pytest.mark.parametrize("request_text", [
+    "buy 5000 of reliance tomorrow",
+    "buy 5000 of reliance when the market opens",
+    "if it dips, buy 5000 of reliance",
+    "buy 5000 of reliance later",
+], ids=["tomorrow", "when", "if", "later"])
+def test_grounding_conditional_request_asks(tmp_path, log_path, request_text):
+    """Item 2: conditional/delayed requests never ground; the code-built question
+    says only immediate trades are supported."""
+    broker = make_broker(tmp_path)
+    before = broker.get_portfolio()
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "BUY", "asset": "RELIANCE.NS", "amount": 5000, "reason": "x"}),
+        confirm_fn=forbidden_confirm, log_path=log_path,
+    )
+    result = pipe.run(request_text, tier=Tier.EXECUTE)
+    assert result.status == "CLARIFY"
+    assert result.clarification and "immediate" in result.clarification.lower()
+    assert broker.get_portfolio() == before
+
+
+def test_grounding_mixed_action_verbs_ask(tmp_path, log_path):
+    """Item 3: a request carrying verbs for two actions (sell AND buy) is ambiguous
+    -> ask. (A SWITCH written with only switch/move verbs stays fine: see the
+    legitimate SWITCH test above.)"""
+    broker = make_broker(tmp_path)
+    before = broker.get_portfolio()
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "BUY", "asset": "RELIANCE.NS", "amount": 5000, "reason": "x"}),
+        confirm_fn=forbidden_confirm, log_path=log_path,
+    )
+    result = pipe.run("sell and buy reliance for 5000", tier=Tier.EXECUTE)
+    assert result.status == "CLARIFY"
+    assert broker.get_portfolio() == before
+
+
+def test_grounding_polite_command_executes(tmp_path, log_path):
+    """Item 4: 'can you ... ?' is a polite command, not a question, so a fully
+    grounded trade still executes (the trailing '?' must not block it)."""
+    broker = make_broker(tmp_path)
+    confirm = RecordingConfirm(True)
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "BUY", "asset": "TCS.NS", "amount": 5000, "reason": "x"}),
+        confirm_fn=confirm, log_path=log_path,
+    )
+    result = pipe.run("can you buy 5000 of TCS?", tier=Tier.EXECUTE)
+    assert result.status == "EXECUTED"
+    assert len(confirm.calls) == 1
+
+
+def test_grounding_genuine_question_asks(tmp_path, log_path):
+    """Item 4 guard: 'can I buy ... ?' stays a question -> ask, never execute."""
+    broker = make_broker(tmp_path)
+    before = broker.get_portfolio()
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "BUY", "asset": "RELIANCE.NS", "amount": 5000, "reason": "x"}),
+        confirm_fn=forbidden_confirm, log_path=log_path,
+    )
+    result = pipe.run("can I buy 5000 of reliance?", tier=Tier.EXECUTE)
+    assert result.status == "CLARIFY"
+    assert broker.get_portfolio() == before

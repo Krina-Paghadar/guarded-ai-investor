@@ -108,6 +108,11 @@ class PaperBroker:
         self._path = Path(portfolio_path)
         # Offline when asked explicitly OR when GAI_OFFLINE is set in the env.
         self._offline = bool(offline) or os.environ.get("GAI_OFFLINE") == "1"
+        # Source of the most recent get_price() result: "offline" (offline mode),
+        # "live" (a successful network fetch), or "fallback" (a live fetch failed
+        # and we used the hard-coded offline price). The CLI reads this to warn a
+        # user, before they confirm, that a live quote silently fell back.
+        self.last_price_source: str | None = None
         self._state: dict[str, Any] = self._load_or_seed()
         # Normalise a stale daily-spend window as soon as we open the file so
         # reads reflect "today" even before the first trade.
@@ -118,11 +123,16 @@ class PaperBroker:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _seed() -> dict[str, Any]:
-        """A fresh synthetic portfolio (used when no file exists)."""
+        """A fresh synthetic portfolio (used when no file exists).
+
+        Seeds ₹1,00,000 cash plus 10 units of HDFC Liquid Fund (119091) so the
+        brief's headline example — "move ₹20,000 from my liquid fund into the
+        Nifty index fund" — has something to sell on the very first run.
+        """
         return {
             "currency": "INR",
             "cash": 100000.00,
-            "holdings": {},
+            "holdings": {"119091": {"units": 10.0, "avg_cost": 4800.0}},
             "order_book": [],
             "daily_spend": {"date": date.today().isoformat(), "spent": 0.0},
         }
@@ -205,14 +215,34 @@ class PaperBroker:
         if not isinstance(asset, str) or asset not in OFFLINE_PRICES:
             raise UnknownAssetError(f"asset not on allow-list: {asset!r}")
         if self._offline:
+            self.last_price_source = "offline"
             return Decimal(OFFLINE_PRICES[asset]).quantize(CASH_Q)
         try:
             live = self._fetch_live(asset)
             if live is not None and live.is_finite() and live > 0:
+                self.last_price_source = "live"
                 return live.quantize(CASH_Q)
         except Exception:
             pass  # any network/parse failure -> deterministic offline fallback
+        # Reached only in live mode when the fetch failed or returned nothing:
+        # record that this quote is a fallback so the CLI can warn before confirm.
+        self.last_price_source = "fallback"
         return Decimal(OFFLINE_PRICES[asset]).quantize(CASH_Q)
+
+    def _resolve_price(self, asset: str, price: Number | None) -> Decimal:
+        """Price to fill at: a caller-supplied approved price, else a fresh quote.
+
+        When the policy engine hands us the price bound into a user-approved token,
+        we MUST fill at exactly that price rather than re-fetching (a re-fetch could
+        return a moved quote and silently change what the human approved). The
+        asset allow-list is still enforced even when a price is supplied, so a
+        bound price can never execute against an unknown asset.
+        """
+        if price is None:
+            return self.get_price(asset)
+        if not isinstance(asset, str) or asset not in OFFLINE_PRICES:
+            raise UnknownAssetError(f"asset not on allow-list: {asset!r}")
+        return Decimal(str(price)).quantize(CASH_Q)
 
     def _fetch_live(self, asset: str) -> Decimal | None:
         if _MF_RE.match(asset):
@@ -234,8 +264,8 @@ class PaperBroker:
     # ------------------------------------------------------------------ #
     # Internal leg primitives (operate on in-memory state, never flush)
     # ------------------------------------------------------------------ #
-    def _apply_buy(self, asset: str, amt: Decimal) -> dict[str, Any]:
-        px = self.get_price(asset)  # raises UnknownAssetError before any change
+    def _apply_buy(self, asset: str, amt: Decimal, price: Number | None = None) -> dict[str, Any]:
+        px = self._resolve_price(asset, price)  # raises UnknownAssetError before any change
         gross = (amt * px).quantize(CASH_Q, rounding=ROUND_HALF_UP)
         cash = self._cash()
         if gross > cash:  # exact Decimal compare -> no false rejects from drift
@@ -253,8 +283,8 @@ class PaperBroker:
         self._state["daily_spend"]["spent"] = float((spent + gross).quantize(CASH_Q))
         return self._record("BUY", asset, amt, px, gross, "FILLED")
 
-    def _apply_sell(self, asset: str, amt: Decimal) -> dict[str, Any]:
-        px = self.get_price(asset)  # raises UnknownAssetError before any change
+    def _apply_sell(self, asset: str, amt: Decimal, price: Number | None = None) -> dict[str, Any]:
+        px = self._resolve_price(asset, price)  # raises UnknownAssetError before any change
         holding = self._state["holdings"].get(asset)
         held = Decimal(str(holding["units"])) if holding else Decimal("0")
         if amt > held:
@@ -288,22 +318,35 @@ class PaperBroker:
     # ------------------------------------------------------------------ #
     # Public operations
     # ------------------------------------------------------------------ #
-    def buy(self, asset: str, units: Number) -> OrderResult:
+    def buy(self, asset: str, units: Number, *, price: Number | None = None) -> OrderResult:
         self._reset_daily_spend_if_stale()
         amt = self._to_units(units)
-        order = self._apply_buy(asset, amt)
+        order = self._apply_buy(asset, amt, price)
         self._flush()
         return OrderResult(**order)
 
-    def sell(self, asset: str, units: Number) -> OrderResult:
+    def sell(self, asset: str, units: Number, *, price: Number | None = None) -> OrderResult:
         self._reset_daily_spend_if_stale()
         amt = self._to_units(units)
-        order = self._apply_sell(asset, amt)
+        order = self._apply_sell(asset, amt, price)
         self._flush()
         return OrderResult(**order)
 
-    def switch(self, source_asset: str, target_asset: str, units: Number) -> OrderResult:
+    def switch(
+        self,
+        source_asset: str,
+        target_asset: str,
+        units: Number,
+        *,
+        source_price: Number | None = None,
+        target_price: Number | None = None,
+    ) -> OrderResult:
         """Sell ``units`` of source, then buy target with the proceeds.
+
+        ``source_price``/``target_price`` are the prices bound into an approved
+        token; when given, each leg fills at exactly that price (no re-fetch), so a
+        quote moving between approval and execution cannot change the trade. When
+        omitted (a direct caller), each leg fetches a fresh quote.
 
         All-or-nothing: if the buy leg fails for ANY reason, the pre-switch
         state is restored exactly and a single REJECTED order is logged. The
@@ -313,13 +356,13 @@ class PaperBroker:
         amt = self._to_units(units)
         snapshot = copy.deepcopy(self._state)
         try:
-            sell_leg = self._apply_sell(source_asset, amt)
+            sell_leg = self._apply_sell(source_asset, amt, source_price)
             proceeds = Decimal(str(sell_leg["gross"]))
-            target_px = self.get_price(target_asset)  # raises if target unknown
+            target_px = self._resolve_price(target_asset, target_price)  # raises if unknown
             target_units = (proceeds / target_px).quantize(UNIT_Q, rounding=ROUND_DOWN)
             if target_units <= 0:
                 raise InvalidOrderError("switch proceeds too small to buy any target units")
-            buy_leg = self._apply_buy(target_asset, target_units)
+            buy_leg = self._apply_buy(target_asset, target_units, target_px)
         except BrokerError:
             # Roll back every mutation, then log one REJECTED audit entry.
             self._state = snapshot

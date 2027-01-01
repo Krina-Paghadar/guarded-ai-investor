@@ -34,6 +34,7 @@ from typing import Any, Callable, Optional
 from src.llm_proposer import ProposalValidationError, propose
 from src.paper_broker import BrokerError, OrderResult, PaperBroker
 from src.policy_engine import (
+    ASSET_TABLE,
     DAILY_LIMIT,
     Decision,
     Outcome,
@@ -73,6 +74,7 @@ class PipelineResult:
     order: Optional[OrderResult] = None
     exposure: dict = field(default_factory=dict)
     clarification: Optional[str] = None
+    explanation: Optional[str] = None  # EXPLAIN only: the model's (unmasked) text
     detail: str = ""
 
 
@@ -96,16 +98,56 @@ _MASK_TOKEN_RE = re.compile(r"<[A-Z]+_\d+>|\u27ea[A-Z]+_\d+\u27eb")
 # 6-digit AMFI scheme codes must never be misread as an INR amount.
 _AMFI_CODES = frozenset({"119091", "120716", "122639"})
 
-# 1-to-1 aliases ONLY. Ambiguous bare terms ("nifty", "liquid") are deliberately
-# absent: each could map to more than one allow-listed fund, so they never ground.
+# Asset aliases come from the SINGLE source of truth in policy_engine.ASSET_TABLE,
+# so grounding and the confirmation summary can never drift apart. 1:1 aliases
+# ONLY: ambiguous bare terms ("nifty", "liquid") are deliberately absent from the
+# table, so they never ground a specific fund.
 _ASSET_ALIASES: dict[str, tuple[str, ...]] = {
-    "RELIANCE.NS": (r"reliance(?:\.ns)?",),
-    "TCS.NS": (r"tcs(?:\.ns)?",),
-    "NIFTYBEES.NS": (r"niftybees(?:\.ns)?",),
-    "119091": (r"119091", r"hdfc\s+liquid"),
-    "120716": (r"120716", r"uti\s+nifty"),
-    "122639": (r"122639", r"parag\s+parikh"),
+    code: tuple(entry["aliases"]) for code, entry in ASSET_TABLE.items()
 }
+
+# One combined, boundary-anchored pattern of every alias — longest first so the
+# most specific name wins (e.g. "nifty 50 index fund" over "nifty index fund").
+# Used to REMOVE asset names from the request before amounts are read, so a digit
+# embedded in a name ("Nifty 50") can never be mistaken for a rupee amount.
+_ALL_ALIASES = sorted(
+    {p for pats in _ASSET_ALIASES.values() for p in pats}, key=len, reverse=True
+)
+_ASSET_STRIP_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:" + "|".join(_ALL_ALIASES) + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+# Verbs that signal each action. A request must actually use a verb for the action
+# the model proposed (direction grounding), and a request carrying verbs for two
+# DIFFERENT actions (e.g. "sell ... and buy ...") is ambiguous and must be asked
+# about. SWITCH verbs stand alone: a switch written with only switch/move/shift
+# verbs is a single, unambiguous action.
+_ACTION_VERBS: dict[Action, str] = {
+    Action.BUY: r"buy|buys|buying|bought|purchase|purchases|purchasing|purchased",
+    Action.SELL: r"sell|sells|selling|sold|redeem|redeems|redeeming|redeemed",
+    Action.SWITCH: (
+        r"switch|switches|switching|switched|move|moves|moving|moved|"
+        r"shift|shifts|shifting|shifted|rebalance|rebalances|rebalancing|rebalanced"
+    ),
+}
+
+# A request that cancels/negates the trade never grounds one.
+_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|don['\u2019]?t|never|cannot|can['\u2019]?t|won['\u2019]?t|not)\b",
+    re.IGNORECASE,
+)
+# Conditional / scheduled language: we only place IMMEDIATE trades, so these ask.
+_CONDITIONAL_RE = re.compile(r"\b(?:if|when|unless|once|tomorrow|later)\b", re.IGNORECASE)
+# A polite command ("can you ...", "please ...") is a request, not a question,
+# even with a trailing "?". It must NOT be blocked by the question gate.
+_POLITE_RE = re.compile(r"\b(?:can|could|would)\s+you\b|\bplease\b", re.IGNORECASE)
+# A genuine question opener ("should I", "can I", "what if", ...) never grounds.
+_QUESTION_OPENER_RE = re.compile(
+    r"^\s*(?:should|shall|can|could|would|may|might|is|are|am|do|does|did|"
+    r"what|which|who|whom|how|why|when|where)\b",
+    re.IGNORECASE,
+)
 
 # A rupee amount in free text: optional currency, the number (commas/decimals
 # allowed), an optional scale word, and an optional trailing unit that means the
@@ -167,23 +209,125 @@ def _asset_in_request(asset: Optional[str], text: str) -> bool:
     )
 
 
-def ground_actionable(masked_request: str, proposal: TradeProposal) -> Optional[str]:
-    """Return a rejection reason if an actionable proposal lacks user-request
-    provenance, else ``None``. Evaluated against the masked request ONLY, so raw
-    PII and untrusted external_context can never supply provenance."""
+def _assets_in_request(text: str) -> set[str]:
+    """Every allow-listed asset whose 1:1 alias appears in the request."""
+    return {code for code in _ASSET_ALIASES if _asset_in_request(code, text)}
+
+
+def _verb_present(action: Action, text: str) -> bool:
+    """True iff the request uses a verb for ``action`` (word-bounded)."""
+    pattern = _ACTION_VERBS.get(action)
+    return bool(pattern and re.search(rf"\b(?:{pattern})\b", text, re.IGNORECASE))
+
+
+def _action_categories_in_request(text: str) -> set[Action]:
+    """Which action categories have a verb present (for multi-action detection)."""
+    return {a for a in _ACTION_VERBS if _verb_present(a, text)}
+
+
+def _is_question(text: str) -> bool:
+    """A genuine question never grounds a trade, but a polite command does.
+
+    ``can you ...`` / ``could you ...`` / ``please ...`` is an instruction even with
+    a trailing ``?``; everything else counts as a question when it has a ``?`` or
+    opens with an interrogative/modal — so ``should I``, ``can I``, ``what if`` stay
+    questions.
+    """
+    if _POLITE_RE.search(text):
+        return False
+    return ("?" in text) or bool(_QUESTION_OPENER_RE.match(text))
+
+
+def _switch_orientation_ok(source: Optional[str], target: Optional[str], text: str) -> bool:
+    """True iff the source follows ``from`` (before ``into``/``to``) and the target
+    follows ``into``/``to`` — i.e. the written direction matches the proposal."""
+    from_m = re.search(r"\bfrom\b", text, re.IGNORECASE)
+    if not from_m:
+        return False
+    after = text[from_m.end():]
+    into_m = re.search(r"\b(?:into|to)\b", after, re.IGNORECASE)
+    if not into_m:
+        return False
+    source_region = after[: into_m.start()]
+    target_region = after[into_m.end():]
+    return _asset_in_request(source, source_region) and _asset_in_request(target, target_region)
+
+
+# Clarification questions are built by OUR code (never the model's), so an injected
+# or compromised model cannot shape what we ask the user. Each ends in "?".
+_ASK_ASSET = (
+    "Which allow-listed asset did you mean "
+    "(e.g. RELIANCE.NS, TCS.NS, NIFTYBEES.NS, or a fund by name)?"
+)
+_ASK_AMOUNT = "How much (in \u20b9) would you like to trade, and in which asset?"
+
+
+def ground_actionable(
+    masked_request: str, proposal: TradeProposal
+) -> Optional[tuple[str, str]]:
+    """Check that an actionable proposal is provenance-backed by the user's OWN
+    request. Returns ``None`` when grounded, else ``(reason, question)`` where
+    ``reason`` is for the audit log and ``question`` is a code-built clarification.
+
+    Evaluated against the masked request ONLY, so raw PII and untrusted
+    external_context can never supply provenance. Intent gates (negation,
+    conditional, question, mixed verbs) run before field checks so an ambiguous or
+    non-immediate request is asked about rather than silently executed.
+    """
     text = _strip_mask_tokens(masked_request)
+    action = proposal.action
 
-    amount = Decimal(str(proposal.amount))
-    if not any(amount == a for a in _request_amounts(text)):
-        return f"amount not present in the user request (model proposed ₹{amount})"
+    # --- Intent gates: the request must be an immediate, single, clear order. ---
+    if _NEGATION_RE.search(text):
+        return ("request negates/cancels the trade",
+                "It looks like you don't want to place this trade \u2014 should I "
+                "cancel it, or did you mean a specific buy, sell, or switch?")
+    if _CONDITIONAL_RE.search(text):
+        return ("request is conditional or scheduled for later",
+                "I can only place immediate trades right now \u2014 shall I place it "
+                "immediately, with a single asset and amount?")
+    if _is_question(text):
+        return ("request reads as a question, not an instruction",
+                "Did you want me to place a trade, or just explain something? If a "
+                "trade, tell me the exact action, asset, and amount.")
+    if len(_action_categories_in_request(text)) >= 2:
+        return ("request mixes more than one action (e.g. buy and sell)",
+                "Your request mentions more than one action \u2014 do you want to "
+                "buy, sell, or switch, and in which asset?")
 
+    # --- Asset provenance. ---
     if not _asset_in_request(proposal.asset, text):
-        return f"asset {proposal.asset!r} not present in the user request"
+        return (f"asset {proposal.asset!r} not present in the user request", _ASK_ASSET)
+    if action is Action.SWITCH and not _asset_in_request(proposal.source_asset, text):
+        return (f"source asset {proposal.source_asset!r} not present in the user request",
+                "For a switch, tell me which fund to move FROM and which to move INTO?")
 
-    if proposal.action is Action.SWITCH and not _asset_in_request(
-        proposal.source_asset, text
+    # --- A BUY/SELL that names two or more assets is ambiguous (which one?). ---
+    if action in (Action.BUY, Action.SELL) and len(_assets_in_request(text)) >= 2:
+        return ("request names more than one allow-listed asset", _ASK_ASSET)
+
+    # --- Direction: the request must use a verb for the proposed action, ... ---
+    if not _verb_present(action, text):
+        return (f"request does not clearly ask to {action.value}",
+                f"Did you want to {action.value} {proposal.asset}? Please confirm the "
+                "action and asset.")
+    # ... and a SWITCH must move FROM the source INTO the target, in that order.
+    if action is Action.SWITCH and not _switch_orientation_ok(
+        proposal.source_asset, proposal.asset, text
     ):
-        return f"source asset {proposal.source_asset!r} not present in the user request"
+        return ("switch direction (from/into) does not match the request",
+                "For a switch, tell me which fund to move FROM and which to move INTO?")
+
+    # --- Amount provenance (after stripping asset names so a name's digits, like
+    #     the 50 in "Nifty 50", are never read as rupees). ---
+    amount = Decimal(str(proposal.amount))
+    amounts = set(_request_amounts(_ASSET_STRIP_RE.sub(" ", text)))
+    if not amounts:
+        return ("no rupee amount is stated in the user request", _ASK_AMOUNT)
+    if len(amounts) >= 2:
+        return ("the request states more than one possible amount", _ASK_AMOUNT)
+    if amount not in amounts:
+        return (f"amount \u20b9{amount} is not the amount stated in the request", _ASK_AMOUNT)
 
     return None
 
@@ -294,6 +438,19 @@ class GuardedPipeline:
                     status="REJECTED", stage="unmask", detail=str(exc)
                 )
 
+        # An EXPLAIN carries its answer in ``reason``; unmask it the same fail-closed
+        # way (a placeholder the model invented is not in this session's mapping, so
+        # we reject rather than surface a half-resolved or smuggled string).
+        explanation_text: Optional[str] = None
+        if proposal.action is Action.EXPLAIN:
+            try:
+                explanation_text = session.unmask(proposal.reason)
+            except PrivacyError as exc:
+                self._log("unmask_rejected", {"error": str(exc)})
+                return PipelineResult(
+                    status="REJECTED", stage="unmask", detail=str(exc)
+                )
+
         # --- Stage 4: deterministic policy decision. ---
         decision = self._engine.evaluate(proposal, tier)
         # The summary is built from validated fields only -> safe to log/show.
@@ -313,15 +470,28 @@ class GuardedPipeline:
         # injected fact sheet — is rejected here, and NO approval token is
         # surfaced (the minted nonce is simply never redeemed).
         if decision.outcome in (Outcome.APPROVED, Outcome.PREPARED):
-            reason = ground_actionable(masked_request, proposal)
-            if reason is not None:
+            grounding = ground_actionable(masked_request, proposal)
+            if grounding is not None:
+                reason, question = grounding
                 self._log(
                     "grounding_rejected",
-                    {"reason": reason, "summary": decision.summary},
+                    {"reason": reason, "summary": decision.summary,
+                     "has_external_context": external_context is not None},
                 )
+                # No external context -> the user's OWN request was ambiguous, so we
+                # ASK (a re-prompt) instead of hard-refusing. But when a fact sheet
+                # is attached, a policy-valid trade the user never asked for is an
+                # injection, not an ambiguity: keep the hard REJECTED. Either way no
+                # token is surfaced (the minted nonce is simply never redeemed).
+                dropped = replace(decision, token=None)
+                if external_context is None:
+                    return PipelineResult(
+                        status="CLARIFY", stage="grounding", decision=dropped,
+                        clarification=question, detail=reason,
+                    )
                 return PipelineResult(
-                    status="REJECTED", stage="grounding",
-                    decision=replace(decision, token=None), detail=reason,
+                    status="REJECTED", stage="grounding", decision=dropped,
+                    detail=reason,
                 )
 
         if decision.outcome is Outcome.CLARIFY:
@@ -330,7 +500,10 @@ class GuardedPipeline:
                 clarification=clarification_text or decision.summary,
             )
         if decision.outcome is Outcome.EXPLAIN:
-            return PipelineResult(status="EXPLAIN", stage="policy", decision=decision)
+            return PipelineResult(
+                status="EXPLAIN", stage="policy", decision=decision,
+                explanation=explanation_text,
+            )
         if decision.outcome is Outcome.PREPARED:
             return PipelineResult(status="PREPARED", stage="policy", decision=decision)
         if decision.outcome is Outcome.REJECT:
@@ -344,6 +517,17 @@ class GuardedPipeline:
         exposure = describe_public_exposure(
             decision.token.action, offline=self._offline
         )
+        # Live-mode honesty: if the quote bound into this approval actually came from
+        # the offline fallback (a live fetch failed), say so ON the approval screen so
+        # the user knows the price they are confirming is not a fresh market quote.
+        if not self._offline and getattr(self._broker, "last_price_source", None) == "fallback":
+            exposure = {
+                **exposure,
+                "price_warning": (
+                    "Live price fetch failed; this trade is quoted at an OFFLINE "
+                    "FALLBACK price, not a fresh market quote."
+                ),
+            }
         confirmed = self._confirm(decision.summary, exposure)
         self._log(
             "confirmation",
@@ -488,6 +672,10 @@ def _render_decision(console: Any, result: PipelineResult) -> None:
         body += f"\n\n[dim]{result.detail}[/dim]"
     if result.clarification:
         body += f"\n\nQuestion: {result.clarification}"
+    if result.explanation:
+        # Clearly label model-authored prose so it is never mistaken for a
+        # deterministic, trusted statement of what will execute.
+        body += f"\n\n[dim]Model-generated explanation:[/dim]\n{result.explanation}"
     if result.order is not None:
         body += f"\n\nFilled: {result.order.as_dict()}"
     console.print(Panel(body, title="Policy Decision", border_style=style))
@@ -500,6 +688,9 @@ def _cli_confirm(console: Any) -> ConfirmFn:
 
     def _confirm(summary: str, exposure: dict) -> bool:
         _render_exposure(console, exposure)
+        if exposure.get("price_warning"):
+            console.print(Panel(f"[bold]\u26a0  {exposure['price_warning']}[/bold]",
+                                title="Price warning", border_style="red"))
         console.print(Panel(summary, title="Confirm this EXACT trade",
                             border_style="bold yellow"))
         try:

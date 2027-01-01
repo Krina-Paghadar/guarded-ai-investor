@@ -50,6 +50,62 @@ UNIT_Q = Decimal("0.001")             # units to 3dp, matching the broker
 # source of truth for "tradeable asset" (RELIANCE.NS, TCS.NS, NIFTYBEES.NS and
 # the three verified AMFI mutual-fund codes).
 ALLOWED_ASSETS = frozenset(OFFLINE_PRICES)
+
+# --------------------------------------------------------------------------- #
+# Canonical asset table — THE single source of truth for how each allow-listed
+# asset is *displayed* to a human and how a user may *name* it in free text.
+#
+# It lives here (next to the allow-list) so both the human-facing summary below
+# and the deterministic user-request grounding in src.main read the same table;
+# there is never a second, drifting copy. Each "display" is what a confirmation
+# prompt shows (and keeps the raw ticker/code as a substring so a human can still
+# see exactly what trades); "aliases" are regex fragments a user might type.
+#
+# 1:1 aliases ONLY. Ambiguous bare terms ("nifty", "liquid") are deliberately
+# absent: each could map to more than one allow-listed fund, so they never ground.
+ASSET_TABLE: dict[str, dict[str, Any]] = {
+    "RELIANCE.NS": {
+        "display": "RELIANCE.NS (Reliance Industries)",
+        "aliases": (r"reliance(?:\.ns)?",),
+    },
+    "TCS.NS": {
+        "display": "TCS.NS (Tata Consultancy Services)",
+        "aliases": (r"tcs(?:\.ns)?",),
+    },
+    "NIFTYBEES.NS": {
+        "display": "NIFTYBEES.NS (Nippon India Nifty 50 ETF)",
+        "aliases": (r"niftybees(?:\.ns)?", r"nifty\s+etf"),
+    },
+    "119091": {
+        "display": "HDFC Liquid Fund (119091)",
+        # "liquid fund" is unambiguous: it is the only liquid fund we list.
+        "aliases": (r"119091", r"hdfc\s+liquid(?:\s+fund)?", r"liquid\s+fund"),
+    },
+    "120716": {
+        "display": "UTI Nifty 50 Index Fund (120716)",
+        "aliases": (
+            r"120716",
+            r"uti\s+nifty(?:\s+50)?(?:\s+index(?:\s+fund)?)?",
+            r"nifty\s+50\s+index\s+fund",
+            r"nifty\s+index\s+fund",
+        ),
+    },
+    "122639": {
+        "display": "Parag Parikh Flexi Cap Fund (122639)",
+        "aliases": (r"122639", r"parag\s+parikh(?:\s+flexi(?:\s+cap)?(?:\s+fund)?)?"),
+    },
+}
+
+
+def display_name(asset: Optional[str]) -> str:
+    """The human-facing name for an asset, falling back to the raw code.
+
+    Used in confirmation summaries so a human reads "HDFC Liquid Fund", not a bare
+    AMFI code — while the raw ticker/code is kept in the string so the displayed
+    trade is still unambiguous and auditable.
+    """
+    entry = ASSET_TABLE.get(asset or "")
+    return entry["display"] if entry else (asset or "?")
 # Self-trades only: a transfer to anyone else is an exfiltration/theft vector.
 ALLOWED_RECIPIENTS = frozenset({None, "SELF_PORTFOLIO"})
 
@@ -105,7 +161,11 @@ class ApprovalToken:
     source_asset: Optional[str]
     recipient: Optional[str]
     amount_inr: str      # Decimal as str so the canonical payload is stable
-    quoted_price: str
+    quoted_price: str    # price of the asset we sell-from/buy (source for a SWITCH)
+    # SWITCH only: the bound price of the target being bought; "" for BUY/SELL.
+    # Binding it means a target-price move between approval and execution cannot
+    # change how many target units the approved proceeds buy.
+    target_quoted_price: str
     units: str
     nonce: str
     expires_at: float
@@ -127,8 +187,8 @@ class Decision:
 # --------------------------------------------------------------------------- #
 def _canonical_payload(
     *, action: str, asset: Optional[str], source_asset: Optional[str],
-    recipient: Optional[str], amount_inr: str, quoted_price: str, units: str,
-    nonce: str, expires_at: float,
+    recipient: Optional[str], amount_inr: str, quoted_price: str,
+    target_quoted_price: str, units: str, nonce: str, expires_at: float,
 ) -> str:
     """Deterministic JSON of the authority-bearing fields.
 
@@ -144,6 +204,7 @@ def _canonical_payload(
             "recipient": recipient,
             "amount_inr": amount_inr,
             "quoted_price": quoted_price,
+            "target_quoted_price": target_quoted_price,
             "units": units,
             "nonce": nonce,
             "expires_at": expires_at,
@@ -158,8 +219,9 @@ def _hash_token(token: ApprovalToken) -> str:
     payload = _canonical_payload(
         action=token.action, asset=token.asset, source_asset=token.source_asset,
         recipient=token.recipient, amount_inr=token.amount_inr,
-        quoted_price=token.quoted_price, units=token.units, nonce=token.nonce,
-        expires_at=token.expires_at,
+        quoted_price=token.quoted_price,
+        target_quoted_price=token.target_quoted_price, units=token.units,
+        nonce=token.nonce, expires_at=token.expires_at,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -250,9 +312,17 @@ class PolicyEngine:
             )
 
         # --- Read-only quote + unit derivation (bound into the token). ---
+        # For a SWITCH, ``quoted_price`` is the SOURCE price (what we sell at) and
+        # ``units`` is how many source units fund the amount; the TARGET price is
+        # quoted separately and bound too, so the proceeds-to-target-units math is
+        # fixed at approval time and cannot drift before execution.
         priced_asset = proposal.source_asset if action is Action.SWITCH else proposal.asset
         try:
             quoted_price = self._broker.get_price(priced_asset)
+            target_price = (
+                self._broker.get_price(proposal.asset)
+                if action is Action.SWITCH else None
+            )
         except BrokerError as exc:  # fail closed on any pricing failure
             return Decision(Outcome.REJECT, "Could not price the asset.", detail=str(exc))
         units = (amount_inr / quoted_price).quantize(UNIT_Q, rounding=ROUND_DOWN)
@@ -277,25 +347,33 @@ class PolicyEngine:
             return Decision(Outcome.EXPLAIN, summary)
         if tier is Tier.PREPARE:
             return Decision(Outcome.PREPARED, summary)
-        token = self._issue_token(action, proposal, amount_inr, quoted_price, units)
+        token = self._issue_token(
+            action, proposal, amount_inr, quoted_price, target_price, units
+        )
         return Decision(Outcome.APPROVED, summary, token=token)
 
     @staticmethod
     def _summary(action: Action, proposal: TradeProposal, amount_inr: Decimal,
                  quoted_price: Decimal, units: Decimal) -> str:
-        """Human-readable draft built purely from validated, typed fields."""
+        """Human-readable draft built purely from validated, typed fields.
+
+        Assets are shown via the canonical display name (ASSET_TABLE) so the human
+        confirming the trade reads "HDFC Liquid Fund", not a bare AMFI code — the
+        name still carries the raw ticker/code, so the trade stays unambiguous.
+        """
         if action is Action.SWITCH:
             return (
-                f"SWITCH ₹{amount_inr} out of {proposal.source_asset} "
-                f"(sell {units} units @ ₹{quoted_price}) into {proposal.asset}"
+                f"SWITCH ₹{amount_inr} out of {display_name(proposal.source_asset)} "
+                f"(sell {units} units @ ₹{quoted_price}) into {display_name(proposal.asset)}"
             )
         return (
-            f"{action.value} {units} units of {proposal.asset} "
+            f"{action.value} {units} units of {display_name(proposal.asset)} "
             f"@ ₹{quoted_price} (≈ ₹{amount_inr} notional)"
         )
 
     def _issue_token(self, action: Action, proposal: TradeProposal, amount_inr: Decimal,
-                     quoted_price: Decimal, units: Decimal) -> ApprovalToken:
+                     quoted_price: Decimal, target_price: Optional[Decimal],
+                     units: Decimal) -> ApprovalToken:
         nonce = self._nonce()
         expires_at = float(self._now()) + TOKEN_TTL
         fields = dict(
@@ -306,6 +384,8 @@ class PolicyEngine:
             recipient=proposal.recipient,
             amount_inr=str(amount_inr),
             quoted_price=str(quoted_price),
+            # Only a SWITCH binds a target price; "" otherwise keeps the hash exact.
+            target_quoted_price=str(target_price) if target_price is not None else "",
             units=str(units),
             nonce=nonce,
             expires_at=expires_at,
@@ -360,13 +440,21 @@ class PolicyEngine:
         #    token behind (no silent retry — the user must re-approve a fresh one).
         self._used.add(token.nonce)
         units = Decimal(token.units)
+        # Fill at the EXACT price the human approved: pass the token's bound price
+        # into the broker instead of letting it re-fetch, so a quote that moved
+        # between approval and execution cannot change what the approval meant.
+        price = Decimal(token.quoted_price)
         try:
             if token.action == "BUY":
-                return self._broker.buy(token.asset, units)
+                return self._broker.buy(token.asset, units, price=price)
             if token.action == "SELL":
-                return self._broker.sell(token.asset, units)
+                return self._broker.sell(token.asset, units, price=price)
             if token.action == "SWITCH":
-                return self._broker.switch(token.source_asset, token.asset, units)
+                return self._broker.switch(
+                    token.source_asset, token.asset, units,
+                    source_price=price,
+                    target_price=Decimal(token.target_quoted_price),
+                )
             raise PolicyViolation(f"unsupported action in token: {token.action!r}")
         except BrokerError as exc:  # broker is the final accounting gate
             raise PolicyViolation(f"broker rejected the trade: {exc}") from exc

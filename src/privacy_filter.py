@@ -65,6 +65,22 @@ _ORDER_UUID_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Indian mobile: optional +91/0 prefix, [6-9] + 9 digits, tolerating ONE
+# space/hyphen mid-number. Shared by masking and log scrubbing so both accept
+# the same formats (e.g. "98765 43210" and "9876543210").
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+91[-\s]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
+
+# Spaced/grouped account or card number: 3+ digit groups (each ≥2 digits) joined
+# by a single space/hyphen. A match is treated as an account id ONLY when it
+# carries at least 9 digits in total (see _account_digit_count_ok) — the length
+# floor is what keeps short ISO dates like "2027-01-01" from being redacted.
+_SPACED_ACCOUNT_RE = re.compile(r"(?<!\d)\d{2,}(?:[ -]\d{2,}){2,}(?!\d)")
+
+
+def _account_digit_count_ok(value: str) -> bool:
+    """True when a spaced-digit run has ≥9 digits (our bank/demat/card floor)."""
+    return sum(ch.isdigit() for ch in value) >= 9
+
 class PrivacyError(Exception):
     """Fail-closed error: an unmapped placeholder reached :meth:`unmask`.
 
@@ -141,11 +157,13 @@ class PrivacySession:
         #    never alias a placeholder we mint. One-way defang — not restored.
         text = _COLLISION_RE.sub(lambda m: f"\u27ea{m.group(1)}_{m.group(2)}\u27eb", text)
 
-        # 3. PAN (fixed 10-char shape) before any numeric rule.
+        # 3. PAN (fixed 10-char shape) before any numeric rule. Case-insensitive so
+        #    a lower/mixed-case PAN ("abcde1234f") is masked just like "ABCDE1234F".
         text = re.sub(
-            r"\b[A-Z]{5}[0-9]{4}[A-Z]\b",
+            r"\b[A-Za-z]{5}[0-9]{4}[A-Za-z]\b",
             lambda m: self._placeholder_for("PAN", m.group(0)),
             text,
+            flags=re.IGNORECASE,
         )
         # 4. Email: an ``@`` whose domain contains a dot.
         text = re.sub(
@@ -159,13 +177,25 @@ class PrivacySession:
             lambda m: self._placeholder_for("UPI", m.group(0)),
             text,
         )
-        # 6. Indian mobile: optional +91/0 prefix, then [6-9] + 9 digits.
-        text = re.sub(
-            r"(?<!\d)(?:\+91[-\s]?|0)?([6-9]\d{9})(?!\d)",
-            lambda m: self._placeholder_for("PHONE", m.group(1)),
+        # 6. Indian mobile: optional +91/0 prefix, then [6-9] + 9 digits, tolerating
+        #    ONE space/hyphen mid-number so "98765 43210" masks like "9876543210".
+        #    The whole match (incl. any prefix) is replaced.
+        text = _PHONE_RE.sub(
+            lambda m: self._placeholder_for("PHONE", m.group(0)),
             text,
         )
-        # 7. Bank/demat account id: 9–18 digits (6-digit AMFI stays below floor).
+        # 7a. Spaced/grouped bank/card/demat id: 3+ digit groups joined by a single
+        #     space/hyphen, masked only when ≥9 digits in total (so a short date-like
+        #     "2027-01-01" is left alone while "4080 2173 9455 512" is masked).
+        text = _SPACED_ACCOUNT_RE.sub(
+            lambda m: (
+                self._placeholder_for("ACCOUNT", m.group(0))
+                if _account_digit_count_ok(m.group(0)) else m.group(0)
+            ),
+            text,
+        )
+        # 7b. Contiguous bank/demat account id: 9–18 digits (6-digit AMFI stays
+        #     below the floor).
         text = re.sub(
             r"(?<!\d)\d{9,18}(?!\d)",
             lambda m: self._placeholder_for("ACCOUNT", m.group(0)),
@@ -244,13 +274,19 @@ _SECRET_KEY_RE = re.compile(
 )
 
 # Value-level PII patterns reused for stateless log scrubbing (no session needed).
-_VALUE_SCRUBBERS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b"), "[REDACTED_PAN]"),
+# Each entry is (pattern, replacement); replacement may be a str or a callable so
+# the spaced-account rule can apply its ≥9-digit length floor. Order matters:
+# phone runs before the account rules, and the spaced-account rule runs before the
+# contiguous one, so the more specific match wins.
+_VALUE_SCRUBBERS: tuple[tuple[re.Pattern[str], Any], ...] = (
+    (re.compile(r"\b[A-Za-z]{5}[0-9]{4}[A-Za-z]\b", re.IGNORECASE), "[REDACTED_PAN]"),
     (re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"), "[REDACTED_EMAIL]"),
     (re.compile(r"\b[\w.-]+@[a-z]{2,}\b"), "[REDACTED_UPI]"),
     # High-entropy / key-like strings (e.g. ``sk-...``, long base64/hex).
     (re.compile(r"\b(?:sk-)?[A-Za-z0-9+/=_-]{24,}\b"), "[REDACTED_SECRET]"),
-    (re.compile(r"(?<!\d)(?:\+91[-\s]?|0)?[6-9]\d{9}(?!\d)"), "[REDACTED_PHONE]"),
+    (_PHONE_RE, "[REDACTED_PHONE]"),
+    (_SPACED_ACCOUNT_RE,
+     lambda m: "[REDACTED_ACCOUNT]" if _account_digit_count_ok(m.group(0)) else m.group(0)),
     (re.compile(r"(?<!\d)\d{9,18}(?!\d)"), "[REDACTED_ACCOUNT]"),
 )
 
