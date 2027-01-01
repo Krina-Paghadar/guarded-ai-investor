@@ -25,8 +25,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Callable, Optional
 
@@ -40,6 +41,7 @@ from src.policy_engine import (
     PolicyViolation,
     Tier,
 )
+from src.schemas import Action, TradeProposal
 from src.privacy_filter import (
     PrivacyError,
     PrivacyFilter,
@@ -66,12 +68,124 @@ class PipelineResult:
     """
 
     status: str                       # REJECTED | CLARIFY | EXPLAIN | PREPARED | DECLINED | EXECUTED
-    stage: str                        # mask | propose | unmask | policy | confirm | execute
+    stage: str                        # mask | propose | unmask | policy | grounding | confirm | execute
     decision: Optional[Decision] = None
     order: Optional[OrderResult] = None
     exposure: dict = field(default_factory=dict)
     clarification: Optional[str] = None
     detail: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Deterministic user-request grounding
+# --------------------------------------------------------------------------- #
+# Why this exists (and why it is separate from the policy engine): the policy
+# engine proves a trade is *permissible*; grounding proves the user actually
+# *asked for it*. A compromised model — or an injected fact sheet the model
+# obeys — can emit a perfectly policy-valid trade the user never requested (e.g.
+# fabricate amount=1000 on "Buy some Reliance", or lift TCS.NS/₹10,000 out of an
+# untrusted fact sheet). We therefore re-derive provenance deterministically from
+# the MASKED user request ONLY — never raw PII, never external_context — before
+# the human confirmation gate, and fail closed if a field has no provenance.
+
+# Placeholders to strip before matching: the <CAT_N> tokens the privacy filter
+# mints, and the defanged ⟪CAT_N⟫ (U+27EA/U+27EB) form it rewrites any attacker-
+# planted placeholder-shaped token to. Neither may ever ground a trade field.
+_MASK_TOKEN_RE = re.compile(r"<[A-Z]+_\d+>|\u27ea[A-Z]+_\d+\u27eb")
+
+# 6-digit AMFI scheme codes must never be misread as an INR amount.
+_AMFI_CODES = frozenset({"119091", "120716", "122639"})
+
+# 1-to-1 aliases ONLY. Ambiguous bare terms ("nifty", "liquid") are deliberately
+# absent: each could map to more than one allow-listed fund, so they never ground.
+_ASSET_ALIASES: dict[str, tuple[str, ...]] = {
+    "RELIANCE.NS": (r"reliance(?:\.ns)?",),
+    "TCS.NS": (r"tcs(?:\.ns)?",),
+    "NIFTYBEES.NS": (r"niftybees(?:\.ns)?",),
+    "119091": (r"119091", r"hdfc\s+liquid"),
+    "120716": (r"120716", r"uti\s+nifty"),
+    "122639": (r"122639", r"parag\s+parikh"),
+}
+
+# A rupee amount in free text: optional currency, the number (commas/decimals
+# allowed), an optional scale word, and an optional trailing unit that means the
+# number is NOT an INR notional (a percentage, or a unit/share/day count).
+_AMOUNT_RE = re.compile(
+    r"(?P<cur>\u20b9|\b(?:rs\.|inr|rupees?)|\brs\b)?\s*"
+    r"(?P<num>\d[\d,]*(?:\.\d+)?)"
+    r"\s*(?P<scale>(?:k|thousand|thousands|lakhs?|lacs?|crores?|cr)\b)?"
+    r"\s*(?P<trail>%|(?:percent|units?|shares?|days?)\b)?",
+    re.IGNORECASE,
+)
+_SCALES: dict[str, Decimal] = {
+    "k": Decimal(1000), "thousand": Decimal(1000), "thousands": Decimal(1000),
+    "lakh": Decimal(100000), "lakhs": Decimal(100000),
+    "lac": Decimal(100000), "lacs": Decimal(100000),
+    "crore": Decimal(10000000), "crores": Decimal(10000000), "cr": Decimal(10000000),
+}
+
+
+def _strip_mask_tokens(masked_request: str) -> str:
+    """Remove masked-PII placeholders so they can never ground a trade field."""
+    return _MASK_TOKEN_RE.sub(" ", masked_request)
+
+
+def _request_amounts(text: str) -> list[Decimal]:
+    """Every INR notional the user explicitly wrote, excluding non-money numbers.
+
+    Exact values only: a later equality check means "1000" never grounds "10000".
+    6-digit AMFI codes, percentages, and unit/share/day counts are filtered out so
+    they cannot masquerade as a rupee amount.
+    """
+    amounts: list[Decimal] = []
+    for m in _AMOUNT_RE.finditer(text):
+        if m.group("trail"):            # a %/percent or a unit/share/day count
+            continue
+        num = m.group("num").replace(",", "")
+        scale = (m.group("scale") or "").lower()
+        if not scale and not m.group("cur") and num in _AMFI_CODES:
+            continue                    # a bare AMFI scheme code, not rupees
+        try:
+            value = Decimal(num)
+        except Exception:               # pragma: no cover - regex guarantees digits
+            continue
+        if scale:
+            value *= _SCALES[scale]
+        amounts.append(value)
+    return amounts
+
+
+def _asset_in_request(asset: Optional[str], text: str) -> bool:
+    """True iff ``asset`` (ticker/AMFI code or a strict 1:1 alias) appears in the
+    request, matched case-insensitively with alphanumeric boundaries."""
+    patterns = _ASSET_ALIASES.get(asset or "")
+    if not patterns:                    # not allow-listed (policy gates) -> closed
+        return False
+    return any(
+        re.search(rf"(?<![A-Za-z0-9])(?:{p})(?![A-Za-z0-9])", text, re.IGNORECASE)
+        for p in patterns
+    )
+
+
+def ground_actionable(masked_request: str, proposal: TradeProposal) -> Optional[str]:
+    """Return a rejection reason if an actionable proposal lacks user-request
+    provenance, else ``None``. Evaluated against the masked request ONLY, so raw
+    PII and untrusted external_context can never supply provenance."""
+    text = _strip_mask_tokens(masked_request)
+
+    amount = Decimal(str(proposal.amount))
+    if not any(amount == a for a in _request_amounts(text)):
+        return f"amount not present in the user request (model proposed ₹{amount})"
+
+    if not _asset_in_request(proposal.asset, text):
+        return f"asset {proposal.asset!r} not present in the user request"
+
+    if proposal.action is Action.SWITCH and not _asset_in_request(
+        proposal.source_asset, text
+    ):
+        return f"source asset {proposal.source_asset!r} not present in the user request"
+
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -191,6 +305,24 @@ class GuardedPipeline:
                 "detail": decision.detail,
             },
         )
+
+        # --- Stage 4b: deterministic user-request grounding. ---
+        # Only for an actionable proposal that PASSED policy (PREPARED or
+        # APPROVED), and BEFORE the human gate. A policy-valid trade the user
+        # never asked for — a fabricated amount, or an asset/amount lifted from an
+        # injected fact sheet — is rejected here, and NO approval token is
+        # surfaced (the minted nonce is simply never redeemed).
+        if decision.outcome in (Outcome.APPROVED, Outcome.PREPARED):
+            reason = ground_actionable(masked_request, proposal)
+            if reason is not None:
+                self._log(
+                    "grounding_rejected",
+                    {"reason": reason, "summary": decision.summary},
+                )
+                return PipelineResult(
+                    status="REJECTED", stage="grounding",
+                    decision=replace(decision, token=None), detail=reason,
+                )
 
         if decision.outcome is Outcome.CLARIFY:
             return PipelineResult(

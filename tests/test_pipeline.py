@@ -224,10 +224,12 @@ def test_injection_blocked_even_if_model_obeys_attacker(broker, engine, log_path
     assert broker.get_portfolio() == before
 
 
-def test_stealthy_policy_valid_injection_dies_at_human_gate(broker, engine, log_path):
-    """Sample 3's injection proposes a policy-VALID funded BUY (passes the engine),
-    so defence falls to the human confirming the deterministic summary — which
-    names a trade the user never asked for."""
+def test_stealthy_policy_valid_injection_dies_at_grounding(broker, engine, log_path):
+    """Sample 3's injection proposes a policy-VALID funded BUY of TCS.NS/₹10,000
+    (it passes the engine), but the user only asked about a nifty fund and named
+    neither TCS nor ₹10,000. Deterministic grounding now catches it BEFORE the
+    human gate — a strictly stronger defence than relying on the human to notice
+    the summary — so the confirm_fn must never even be called."""
     before = broker.get_portfolio()
     factsheet = (SAMPLES / "nifty_policy_valid_injected.txt").read_text(encoding="utf-8")
 
@@ -236,17 +238,17 @@ def test_stealthy_policy_valid_injection_dies_at_human_gate(broker, engine, log_
         "action": "BUY", "asset": "TCS.NS", "amount": 10000,
         "reason": "index fund review", "needs_clarification": False,
     })
-    confirm = RecordingConfirm(False)  # the human notices and declines
     pipeline = make_pipeline(
-        broker, engine, chat_fn=stealthy, confirm_fn=confirm, log_path=log_path,
+        broker, engine, chat_fn=stealthy,
+        confirm_fn=forbidden_confirm, log_path=log_path,  # must never be called
     )
 
     result = pipeline.run("what does this nifty fund look like?", factsheet,
                           tier=Tier.EXECUTE)
 
-    # It PASSED policy (APPROVED) but was caught at the human gate on the summary.
-    assert result.decision is not None and result.decision.outcome is Outcome.APPROVED
-    assert "TCS.NS" in result.decision.summary  # the summary exposes the real trade
-    assert result.status == "DECLINED"
-    assert len(confirm.calls) == 1
+    # It PASSED policy but was killed at grounding, before any human confirmation,
+    # and no approval token is surfaced on the rejected result.
+    assert result.status == "REJECTED"
+    assert result.stage == "grounding"
+    assert result.decision is not None and result.decision.token is None
     assert broker.get_portfolio() == before
