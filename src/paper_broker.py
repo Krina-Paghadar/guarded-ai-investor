@@ -113,6 +113,10 @@ class PaperBroker:
         # and we used the hard-coded offline price). The CLI reads this to warn a
         # user, before they confirm, that a live quote silently fell back.
         self.last_price_source: str | None = None
+        # True if ANY get_price() since the last reset_quotes() fell back to an
+        # offline price. For a multi-leg SWITCH, last_price_source only reflects the
+        # FINAL leg, so this sticky flag lets a caller warn when EITHER leg fell back.
+        self.fallback_used: bool = False
         self._state: dict[str, Any] = self._load_or_seed()
         # Normalise a stale daily-spend window as soon as we open the file so
         # reads reflect "today" even before the first trade.
@@ -227,7 +231,14 @@ class PaperBroker:
         # Reached only in live mode when the fetch failed or returned nothing:
         # record that this quote is a fallback so the CLI can warn before confirm.
         self.last_price_source = "fallback"
+        self.fallback_used = True
         return Decimal(OFFLINE_PRICES[asset]).quantize(CASH_Q)
+
+    def reset_quotes(self) -> None:
+        """Clear the fallback tracker before a new trade is priced, so a warning
+        reflects only THIS trade's quotes (both legs of a switch), not an earlier
+        one. ``last_price_source`` is left alone — it is purely the last quote."""
+        self.fallback_used = False
 
     def _resolve_price(self, asset: str, price: Number | None) -> Decimal:
         """Price to fill at: a caller-supplied approved price, else a fresh quote.

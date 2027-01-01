@@ -676,3 +676,125 @@ def test_grounding_genuine_question_asks(tmp_path, log_path):
     result = pipe.run("can I buy 5000 of reliance?", tier=Tier.EXECUTE)
     assert result.status == "CLARIFY"
     assert broker.get_portfolio() == before
+
+
+# =========================================================================== #
+# Category 7 — More grounding refinements (follow-up brief)
+#
+#   1. Cancel/avoid/scheduled/past-tense phrasings must ASK, never ground.
+#   2. "at once" is immediate (must work); a SWITCH written "to TGT from SRC"
+#      grounds, but the reversed direction is still blocked.
+#   3. A SWITCH whose EITHER leg was priced from the offline fallback warns
+#      before the user confirms.
+# =========================================================================== #
+@pytest.mark.parametrize("request_text", [
+    "cancel the order to buy 5000 of reliance",
+    "stop the reliance buy of 5000",
+    "avoid buying 5000 of reliance",
+    "no need to buy 5000 of reliance",
+    "whether to buy 5000 of reliance",
+    "buy 5000 of reliance after lunch",
+    "buy 5000 of reliance before the close",
+    "buy 5000 of reliance next week",
+    "buy 5000 of reliance next month",
+    "buy 5000 of reliance on monday",
+    "wanted to buy 5000 of reliance yesterday",
+    "i already bought 5000 of reliance",
+    "i sold 5000 of reliance",
+], ids=["cancel", "stop", "avoid", "no-need", "whether", "after", "before",
+        "next-week", "next-month", "on-weekday", "yesterday", "bought", "sold"])
+def test_grounding_cancel_scheduled_past_tense_asks(tmp_path, log_path, request_text):
+    """Item 1: cancel/avoid, scheduled (after/before/next week/on <day>/yesterday),
+    and past-tense (bought/sold) phrasings never ground an immediate trade."""
+    broker = make_broker(tmp_path)
+    before = broker.get_portfolio()
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "BUY", "asset": "RELIANCE.NS", "amount": 5000, "reason": "x"}),
+        confirm_fn=forbidden_confirm, log_path=log_path,
+    )
+    result = pipe.run(request_text, tier=Tier.EXECUTE)
+    assert result.status == "CLARIFY" and result.stage == "grounding"
+    assert result.clarification and "?" in result.clarification
+    assert broker.get_portfolio() == before
+
+
+def test_grounding_at_once_is_immediate(tmp_path, log_path):
+    """Item 2: 'at once' means immediately and must NOT be read as the conditional
+    'once' — a fully grounded buy still executes."""
+    broker = make_broker(tmp_path)
+    confirm = RecordingConfirm(True)
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "BUY", "asset": "RELIANCE.NS", "amount": 5000, "reason": "x"}),
+        confirm_fn=confirm, log_path=log_path,
+    )
+    result = pipe.run("buy 5000 of reliance at once", tier=Tier.EXECUTE)
+    assert result.status == "EXECUTED"
+    assert len(confirm.calls) == 1
+
+
+def test_grounding_switch_to_target_from_source_executes(tmp_path, log_path):
+    """Item 2: a SWITCH written 'to TARGET from SOURCE' grounds (direction matches
+    the proposal) and executes."""
+    broker = make_broker(tmp_path, holdings={"119091": {"units": 10.0, "avg_cost": 4800.0}})
+    confirm = RecordingConfirm(True)
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "SWITCH", "asset": "NIFTYBEES.NS", "source_asset": "119091",
+             "amount": 10000, "reason": "x"}),
+        confirm_fn=confirm, log_path=log_path,
+    )
+    result = pipe.run("switch 10000 to niftybees from hdfc liquid", tier=Tier.EXECUTE)
+    assert result.status == "EXECUTED"
+    assert result.order.asset == "NIFTYBEES.NS"  # the buy leg filled
+
+
+def test_grounding_switch_reversed_direction_still_blocked(tmp_path, log_path):
+    """Item 2 guard: the reversed direction ('to SOURCE from TARGET') must NOT
+    ground the proposal's from/into orientation."""
+    broker = make_broker(tmp_path, holdings={"119091": {"units": 10.0, "avg_cost": 4800.0}})
+    before = broker.get_portfolio()
+    pipe = make_pipeline(
+        broker, make_engine(broker),
+        chat_fn=make_stub_chat_fn(
+            {"action": "SWITCH", "asset": "NIFTYBEES.NS", "source_asset": "119091",
+             "amount": 10000, "reason": "x"}),
+        confirm_fn=forbidden_confirm, log_path=log_path,
+    )
+    result = pipe.run("switch 10000 to hdfc liquid from niftybees", tier=Tier.EXECUTE)
+    assert result.status == "CLARIFY" and result.stage == "grounding"
+    assert broker.get_portfolio() == before
+
+
+def test_grounding_switch_warns_when_either_leg_is_fallback(tmp_path, log_path):
+    """Item 3: in live mode, if EITHER the source or the target leg silently fell
+    back to an offline price, the approval screen must carry a price warning — even
+    when the LAST quote (the target) succeeded live."""
+    write_portfolio(tmp_path / "portfolio.json",
+                    holdings={"119091": {"units": 10.0, "avg_cost": 4800.0}})
+    broker = PaperBroker(portfolio_path=str(tmp_path / "portfolio.json"), offline=False)
+
+    def fake_fetch(asset):
+        # Source (119091) live fetch FAILS -> fallback; target (NIFTYBEES) succeeds.
+        if asset == "119091":
+            raise RuntimeError("live source fetch failed")
+        return Decimal("280.00")
+
+    broker._fetch_live = fake_fetch  # type: ignore[assignment]
+    engine = make_engine(broker)
+    confirm = RecordingConfirm(True)
+    pipe = GuardedPipeline(
+        broker=broker, engine=engine, privacy_filter=PrivacyFilter(),
+        chat_fn=make_stub_chat_fn(
+            {"action": "SWITCH", "asset": "NIFTYBEES.NS", "source_asset": "119091",
+             "amount": 10000, "reason": "x"}),
+        confirm_fn=confirm, log_path=log_path, offline=False,
+    )
+    result = pipe.run("switch 10000 from hdfc liquid into niftybees", tier=Tier.EXECUTE)
+    assert result.status == "EXECUTED"
+    warning = confirm.calls[0][1].get("price_warning")
+    assert warning and "fallback" in warning.lower()

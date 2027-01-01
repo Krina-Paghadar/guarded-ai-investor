@@ -132,13 +132,25 @@ _ACTION_VERBS: dict[Action, str] = {
     ),
 }
 
-# A request that cancels/negates the trade never grounds one.
+# A request that cancels/negates/avoids the trade never grounds one.
 _NEGATION_RE = re.compile(
-    r"\b(?:do\s+not|don['\u2019]?t|never|cannot|can['\u2019]?t|won['\u2019]?t|not)\b",
+    r"\b(?:do\s+not|don['\u2019]?t|never|cannot|can['\u2019]?t|won['\u2019]?t|not|"
+    r"cancel|stop|avoid|no\s+need)\b",
     re.IGNORECASE,
 )
 # Conditional / scheduled language: we only place IMMEDIATE trades, so these ask.
-_CONDITIONAL_RE = re.compile(r"\b(?:if|when|unless|once|tomorrow|later)\b", re.IGNORECASE)
+# "once" is conditional ("once it dips") EXCEPT in "at once", which means now — a
+# negative lookbehind keeps the immediate sense out of this gate. Weekdays, next
+# week/month, before/after and yesterday are all non-immediate time references.
+_CONDITIONAL_RE = re.compile(
+    r"\b(?:if|when|unless|whether|tomorrow|yesterday|later|after|before|"
+    r"next\s+(?:week|month)|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b"
+    r"|(?<!at\s)\bonce\b",
+    re.IGNORECASE,
+)
+# Past-tense trade verbs describe something already done, not a new instruction.
+_PAST_TRADE_RE = re.compile(r"\b(?:bought|sold)\b", re.IGNORECASE)
 # A polite command ("can you ...", "please ...") is a request, not a question,
 # even with a trailing "?". It must NOT be blocked by the question gate.
 _POLITE_RE = re.compile(r"\b(?:can|could|would)\s+you\b|\bplease\b", re.IGNORECASE)
@@ -239,17 +251,23 @@ def _is_question(text: str) -> bool:
 
 
 def _switch_orientation_ok(source: Optional[str], target: Optional[str], text: str) -> bool:
-    """True iff the source follows ``from`` (before ``into``/``to``) and the target
-    follows ``into``/``to`` — i.e. the written direction matches the proposal."""
+    """True iff the written direction matches the proposal: the source goes with
+    ``from`` and the target with ``into``/``to``, in EITHER order of phrasing —
+    "from SOURCE into TARGET" or "to TARGET from SOURCE". The reversed direction
+    (source and target swapped) must NOT satisfy this, so a back-to-front switch is
+    still asked about rather than executed."""
     from_m = re.search(r"\bfrom\b", text, re.IGNORECASE)
-    if not from_m:
+    to_m = re.search(r"\b(?:into|to)\b", text, re.IGNORECASE)
+    if not from_m or not to_m:
         return False
-    after = text[from_m.end():]
-    into_m = re.search(r"\b(?:into|to)\b", after, re.IGNORECASE)
-    if not into_m:
-        return False
-    source_region = after[: into_m.start()]
-    target_region = after[into_m.end():]
+    if from_m.start() < to_m.start():
+        # "... from SOURCE into/to TARGET": source sits between from and into/to.
+        source_region = text[from_m.end():to_m.start()]
+        target_region = text[to_m.end():]
+    else:
+        # "... to/into TARGET from SOURCE": target sits between into/to and from.
+        target_region = text[to_m.end():from_m.start()]
+        source_region = text[from_m.end():]
     return _asset_in_request(source, source_region) and _asset_in_request(target, target_region)
 
 
@@ -286,6 +304,10 @@ def ground_actionable(
         return ("request is conditional or scheduled for later",
                 "I can only place immediate trades right now \u2014 shall I place it "
                 "immediately, with a single asset and amount?")
+    if _PAST_TRADE_RE.search(text):
+        return ("request describes a past trade, not a new instruction",
+                "That sounds like a trade you already made \u2014 do you want me to "
+                "place a new buy, sell, or switch now?")
     if _is_question(text):
         return ("request reads as a question, not an instruction",
                 "Did you want me to place a trade, or just explain something? If a "
@@ -452,6 +474,11 @@ class GuardedPipeline:
                 )
 
         # --- Stage 4: deterministic policy decision. ---
+        # Clear the broker's fallback tracker first so any price warning reflects
+        # only THIS trade's quotes (a SWITCH quotes both legs during evaluate).
+        reset_quotes = getattr(self._broker, "reset_quotes", None)
+        if callable(reset_quotes):
+            reset_quotes()
         decision = self._engine.evaluate(proposal, tier)
         # The summary is built from validated fields only -> safe to log/show.
         self._log(
@@ -520,7 +547,10 @@ class GuardedPipeline:
         # Live-mode honesty: if the quote bound into this approval actually came from
         # the offline fallback (a live fetch failed), say so ON the approval screen so
         # the user knows the price they are confirming is not a fresh market quote.
-        if not self._offline and getattr(self._broker, "last_price_source", None) == "fallback":
+        # ``fallback_used`` is sticky across BOTH legs of a switch, so the warning
+        # fires if EITHER the source or the target price fell back (not just the
+        # last one quoted).
+        if not self._offline and getattr(self._broker, "fallback_used", False):
             exposure = {
                 **exposure,
                 "price_warning": (
