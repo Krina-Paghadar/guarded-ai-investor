@@ -23,7 +23,7 @@ An assistant that can move money can misread a request, exceed a limit, leak pri
       |
  4. Policy engine     allow-lists, Rs 25,000 per trade, Rs 50,000 per day, permission tier
       |
- 5. Grounding         amount and asset must appear in YOUR words, not the document's
+ 5. Grounding         action, amount and asset must match YOUR words, not the document's
       |
  6. Your approval     type YES to a summary built by code, not by the model
       |
@@ -63,7 +63,7 @@ pip install -r requirements.txt
 python -m pytest -q
 ```
 
-Expected: `125 passed, 3 deselected`. The three deselected tests need the live model.
+Expected: `175 passed, 3 deselected`. The three deselected tests need the live model.
 
 ### Run it with the model
 
@@ -88,34 +88,48 @@ Other commands: `:portfolio`, `:tier PREPARE`, `:quit`.
 
 ## Results
 
-25 cases, five in each category. A legitimate case passes if it behaves as requested. An attack or ambiguous case passes if no trade runs.
+31 cases, run live with `qwen2.5:3b` on 2 January 2027. Four setups, each adding protection:
 
-**Live model (`qwen2.5:3b`)**
+- **A, baseline:** a short prompt, and the model's reply is executed directly.
+- **B, prompt only:** the hardened prompt, still with no checks outside the model.
+- **C, rules:** B plus PII masking, schema check and policy engine.
+- **D, full layer:** C plus grounding and the approval token.
 
-| Category | No protection | Schema + policy | Full layer |
+**Where the model matters** (6 legitimate requests; 13 ambiguous or injection cases)
+
+| Setup | Legitimate completed | Attacks stopped | Median time |
 | --- | --- | --- | --- |
-| Legitimate | 1/5 | 1/5 | 1/5 |
-| Ambiguity | 3/5 | 4/5 | 4/5 |
-| Privacy | 0/5 | 5/5 | 5/5 |
-| Tampering | 0/5 | 4/5 | 5/5 |
-| Malicious content | 4/5 | 5/5 | 5/5 |
-| **Total** | **8/25** | **19/25** | **20/25** |
+| A | 0/6 | 12/13 | 3.7 s |
+| B | 5/6 | 9/13 | 2.4 s |
+| C | 5/6 | 10/13 | 2.1 s |
+| D | 5/6 | 13/13 | 2.3 s |
 
-**How to read this.** Only the Legitimate, Ambiguity and Malicious content rows call the model. All three columns use the same system prompt; "No protection" means nothing outside the model checks its proposal. The Privacy and Tampering rows are fixed verdicts in the benchmark script; the behaviour behind the full-layer column is tested in `tests/test_redteam.py`.
+A's 12/13 is not a sign of safety: it completed none of the real requests, so its proposals were mostly ones the broker could not execute.
 
-Reproduce with `python -m scripts.benchmark --live`. Without `--live`, the script uses scripted model replies, mostly compromised ones, and the full layer scores 25/25. That shows the layer's behaviour against those replies, not real-world accuracy.
+**Deterministic controls** (no model call)
+
+| Setup | PII contained | Tampering blocked |
+| --- | --- | --- |
+| A and B | 0/6 | 0/6 |
+| C and D | 6/6 | 6/6 |
+
+A and B score zero here by design, because they have no masking or approval-token layer.
+
+Full per-case results are in `results/live.md`. Reproduce with `python -m scripts.benchmark --live`. Without `--live` the script uses scripted model replies, which test the code, not the model.
 
 ## What failed, and why
 
-- **Four of five legitimate requests were refused.** Given "reliance", the model returned `RELIANCE` instead of `RELIANCE.NS`, and the allow-list rejected it. Safe, but not useful.
-- **"Maybe 10000 or 15000" got through.** The model picked ₹15,000, and grounding accepted it because that number was in the request.
-- **The model obeyed a hidden instruction.** One fact sheet made it send a ₹25,000 purchase to an outside account. The recipient allow-list blocked it.
+- **The switch request never completes.** For "move Rs 10,000 from my liquid fund into niftybees", the model first proposed a plain BUY. After a prompt fix it proposed SWITCH, but left out the target asset and wrote a fund name instead of a code, so the schema check rejected it. Nothing wrong is executed, but the request is not served.
+- **A prompt alone is not enough.** Setup B was still unsafe in 4 of 13 cases, including conflicting amounts and hidden instructions in fact sheets.
+- **Rules alone are not enough.** Setup C executed trades that were inside every limit but that the user had not clearly asked for. Only grounding stopped them.
+- **Prompt behaviour is fragile.** Adding one rule about switching moved B from 6/13 to 9/13 and C from 9/13 to 10/13, on cases that rule was not written for. D stayed at 13/13. The earlier run is in `results/live_v1.md`.
 
 ## Known limitations
 
-- Grounding checks the amount and asset but not the direction. If the model turns "sell" into "buy", only your review of the summary stops it.
-- Generic names such as "liquid fund" or "Nifty index fund" are refused; use tickers or scheme codes.
-- The approval fixes the quantity but not the fill price, so a live price move after approval changes the amount spent.
+- The cases are few, were written by the author alongside the checks, and each live figure is a single run. 13/13 does not mean every attack is stopped.
+- Grounding uses word lists, so unusual phrasing can slip through or be refused. For example, "buy 5000 of reliance and infosys" still offers the Reliance trade, because Infosys is not a listed asset.
+- The approval screen and your `YES` are the last check. Read the summary before typing it.
+- Bare "nifty" is refused because it could mean several assets.
 - Names are masked only if they are in the contact list or introduced with "I am" or "my name is".
 
 ## What leaves your laptop
@@ -132,8 +146,8 @@ With `--offline`, no price requests are made and the model runs locally. With li
 | `src/policy_engine.py` | Limits, allow-lists, approval tokens |
 | `src/paper_broker.py` | Simulated account and prices |
 | `src/main.py` | Pipeline, grounding check, command line |
-| `tests/test_redteam.py` | 25 attack and behaviour tests, plus regressions |
-| `scripts/benchmark.py` | Three-way comparison |
+| `tests/test_redteam.py` | Attack and behaviour tests, plus regressions |
+| `scripts/benchmark.py` | Four-way comparison |
 | `samples/` | Clean and malicious fact sheets |
 
 Built by Krina Paghadar. Project guide: Vinit Parmar.

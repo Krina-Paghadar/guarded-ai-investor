@@ -51,6 +51,10 @@ Rules:
 - For BUY, SELL, or SWITCH, set "asset" to the exact ticker or AMFI code given
   (and "source_asset" only for SWITCH), and set "amount" to the positive INR value
   from the request as a plain number (strip ₹ and commas).
+- Moving, switching, or shifting money FROM one asset INTO another is always a
+  SWITCH, never a BUY: set "source_asset" to the exact code of the FROM asset and
+  "asset" to the exact code of the INTO asset (e.g. "shift ₹5,000 out of TCS.NS
+  into 120716" -> action SWITCH, source_asset "TCS.NS", asset "120716").
 - Rupee (₹/INR) amounts are converted to units automatically by the policy engine.
   When a rupee amount is given, do not ask whether the user meant INR or shares.
 - For ordinary trades in the user's own portfolio, set "recipient" to null.
